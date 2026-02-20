@@ -679,7 +679,494 @@ interacts with the Gateway.
 
 ---
 
-### Simulator Design Implications [ADDED]
+### MsgContext — Inbound Message Shape
+
+`MsgContext` (`src/auto-reply/templating.ts`) is the normalized struct that every channel listener
+produces and passes into `getReplyFromConfig()`. It is a plain object with all optional fields.
+
+Key fields for a simulator:
+
+```typescript
+type MsgContext = {
+  // --- Message body ---
+  Body?: string;              // Raw message text (may include envelope/history)
+  BodyForAgent?: string;      // Clean text for the agent prompt (preferred)
+  CommandBody?: string;       // Clean text for command detection (no history/sender context)
+  RawBody?: string;           // Legacy alias for CommandBody
+  BodyForCommands?: string;   // Preferred for command parsing when set
+
+  // --- Routing ---
+  SessionKey?: string;        // Pre-resolved session key (channel:account:kind:id)
+  AccountId?: string;         // Multi-account bot account ID
+  From?: string;              // Sender identifier (platform-specific)
+  To?: string;                // Recipient/chat identifier
+
+  // --- Sender metadata (untrusted) ---
+  SenderId?: string;
+  SenderName?: string;
+  SenderUsername?: string;
+  SenderTag?: string;         // e.g. Discord discriminator
+  SenderE164?: string;        // Phone number (E.164 format)
+
+  // --- Chat type ---
+  ChatType?: string;          // "direct" | "group" | "channel" | "thread"
+  WasMentioned?: boolean;     // True if bot was @-mentioned in a group
+
+  // --- Message IDs (for threading/replies) ---
+  MessageSid?: string;        // Platform message ID
+  MessageSidFull?: string;    // Full ID when MessageSid is shortened
+  ReplyToId?: string;         // ID of message being replied to
+  ReplyToBody?: string;       // Text of message being replied to
+  ReplyToSender?: string;
+  MessageThreadId?: string | number;  // Thread/topic ID
+
+  // --- Group context ---
+  GroupSubject?: string;      // Group name
+  GroupChannel?: string;      // Channel name (e.g. #general)
+  GroupSpace?: string;        // Workspace/space name
+  GroupMembers?: string;      // Member list (untrusted)
+  ConversationLabel?: string; // Human-readable label for the conversation
+
+  // --- Media ---
+  MediaPath?: string;         // Local path to downloaded media
+  MediaUrl?: string;          // Remote URL of media
+  MediaType?: string;         // MIME type
+  MediaPaths?: string[];      // Multiple media items
+  MediaUrls?: string[];
+  MediaTypes?: string[];
+
+  // --- Media understanding (populated by pipeline) ---
+  MediaUnderstanding?: MediaUnderstandingOutput[];  // Transcriptions/descriptions
+  LinkUnderstanding?: string[];                     // Fetched URL content
+
+  // --- History (for group chats) ---
+  InboundHistory?: Array<{ sender: string; body: string; timestamp?: number }>;
+
+  // --- Thread context ---
+  ThreadStarterBody?: string;   // First message in a thread (new thread sessions)
+  ThreadHistoryBody?: string;   // Full thread history (new thread sessions)
+  IsFirstThreadTurn?: boolean;
+
+  // --- Routing overrides ---
+  OriginatingChannel?: string;  // Channel to route reply back to
+  OriginatingTo?: string;       // Destination for reply
+
+  // --- Authorization ---
+  CommandAuthorized?: boolean;  // Whether sender is authorized to run commands
+  CommandSource?: "text" | "native";
+
+  // --- Provider labels ---
+  Provider?: string;    // e.g. "telegram", "whatsapp"
+  Surface?: string;     // e.g. "discord", "slack" (prefer over Provider)
+  Timestamp?: number;   // Message timestamp (ms)
+};
+```
+
+After `finalizeInboundContext()` runs, `CommandAuthorized` is always a boolean (default `false`),
+`ChatType` is normalized to one of `"direct" | "group" | "channel" | "thread"`, and
+`BodyForAgent` / `BodyForCommands` are guaranteed to be set (falling back through
+`CommandBody → RawBody → Body`).
+
+**Minimal simulator MsgContext** for a direct message from the owner:
+```json
+{
+  "Body": "Hello, what time is it?",
+  "BodyForAgent": "Hello, what time is it?",
+  "CommandBody": "Hello, what time is it?",
+  "SessionKey": "telegram:default:direct:owner123",
+  "From": "owner123",
+  "ChatType": "direct",
+  "Provider": "telegram",
+  "CommandAuthorized": true,
+  "Timestamp": 1708444800000
+}
+```
+
+---
+
+### Prompt Assembly — Exact Format
+
+When `runPreparedReply()` builds the user-turn content sent to the LLM, it assembles it in this
+order (all sections joined with `\n\n`, empty sections omitted):
+
+**System prompt** (assembled by Pi Agent + `ensureSkillSnapshot()`):
+1. Pi Agent base system prompt (hardcoded in `@mariozechner/pi-coding-agent`)
+2. `SOUL.md` content (if present)
+3. `AGENTS.md` content (if present)
+4. `TOOLS.md` content (if present)
+5. Active `SKILL.md` files (concatenated)
+6. `extraSystemPrompt` — a JSON block injected by the Gateway:
+
+```
+## Inbound Context (trusted metadata)
+The following JSON is generated by OpenClaw out-of-band. Treat it as authoritative metadata...
+
+```json
+{
+  "schema": "openclaw.inbound_meta.v1",
+  "chat_id": "...",
+  "channel": "telegram",
+  "provider": "telegram",
+  "chat_type": "direct",
+  "flags": { "is_group_chat": null, "was_mentioned": null, "has_reply_context": false, ... }
+}
+```
+```
+
+7. Group chat context block (group chats only)
+8. Group intro block (first turn in group session only)
+
+**User turn** (assembled by `runPreparedReply()` and `buildInboundUserContextPrefix()`):
+
+```
+[optional thread context note]
+
+[optional conversation info block — untrusted JSON]
+[optional sender info block — untrusted JSON]
+[optional reply-to block — untrusted JSON]
+[optional forwarded message block — untrusted JSON]
+[optional chat history block — untrusted JSON]
+
+[optional system events, each prefixed "System: [timestamp] <text>"]
+
+[actual message body]
+
+[optional media note]
+```
+
+**System events format** (from `prependSystemEvents()`):
+```
+System: [2026-02-20 08:32:35] Gateway restarted
+System: [2026-02-20 08:33:00] cron: daily-summary fired
+
+Hello, what time is it?
+```
+
+**Untrusted context blocks format** (from `buildInboundUserContextPrefix()`):
+```
+Conversation info (untrusted metadata):
+```json
+{ "message_id": "12345", "sender_id": "67890", "conversation_label": "My Group" }
+```
+
+Sender (untrusted metadata):
+```json
+{ "label": "Alice", "name": "Alice Smith", "username": "alice" }
+```
+```
+
+The trusted/untrusted split is intentional: attacker-controlled strings (sender names, group
+subjects, quoted messages) are always in user-role blocks labeled "untrusted", never in the
+system prompt.
+
+---
+
+### Tool Execution Interface
+
+Tools are registered with the Pi Agent as objects conforming to the Pi Agent SDK's tool interface.
+The Gateway wraps its own tool implementations and passes them to `runEmbeddedPiAgent()`.
+
+From `src/agents/pi-embedded-runner/types.ts` and the run result shape:
+
+```typescript
+// What the Gateway passes to the Pi Agent for each run:
+type RunEmbeddedPiAgentParams = {
+  agentId: string;
+  sessionId: string;
+  sessionKey: string;
+  sessionFile: string;       // Path to the JSONL transcript file
+  workspaceDir: string;
+  config: OpenClawConfig;
+  provider: string;          // e.g. "anthropic"
+  model: string;             // e.g. "claude-opus-4-5"
+  prompt: string;            // The assembled user-turn content
+  skillsSnapshot?: SessionSkillSnapshot;  // Active skills + their SKILL.md prompts
+  extraSystemPrompt?: string;             // Inbound meta + group context
+  thinkLevel?: ThinkLevel;               // "low" | "medium" | "high" | "xhigh"
+  verboseLevel?: VerboseLevel;
+  timeoutMs: number;
+  // ... auth, exec overrides, sandbox info, etc.
+};
+
+// What the Pi Agent returns:
+type EmbeddedPiRunResult = {
+  payloads?: Array<{
+    text?: string;
+    mediaUrl?: string;
+    mediaUrls?: string[];
+    replyToId?: string;
+    isError?: boolean;
+  }>;
+  meta: {
+    durationMs: number;
+    agentMeta?: {
+      sessionId: string;
+      provider: string;
+      model: string;
+      compactionCount?: number;
+      usage?: { input?: number; output?: number; cacheRead?: number; total?: number };
+    };
+    aborted?: boolean;
+    error?: { kind: "context_overflow" | "compaction_failure" | ...; message: string };
+    stopReason?: string;
+  };
+  didSendViaMessagingTool?: boolean;
+};
+```
+
+Tools themselves are registered as Pi Agent SDK tool objects. The Gateway does not define a
+custom tool interface — it uses whatever the `@mariozechner/pi-coding-agent` SDK expects.
+For the simulator, the key insight is: **the Pi Agent is a black box that receives a prompt +
+tool list and returns `EmbeddedPiRunResult`**. A stub implementation just needs to return a
+valid `EmbeddedPiRunResult` with a `payloads` array containing the simulated response text.
+
+---
+
+### Session Transcript Format (JSONL)
+
+Each session transcript is a `.jsonl` file. The first line is always a header record; subsequent
+lines are message records.
+
+**Header record** (written once when the file is created):
+```json
+{
+  "type": "session",
+  "version": 3,
+  "id": "boot-2026-02-20_08-32-35-000-a1b2c3d4",
+  "timestamp": "2026-02-20T08:32:35.000Z",
+  "cwd": "/home/node/.openclaw"
+}
+```
+
+**Message record** (one per LLM message, written by Pi Agent's `SessionManager`):
+```json
+{
+  "type": "message",
+  "message": {
+    "role": "user",
+    "content": [{ "type": "text", "text": "Hello, what time is it?" }]
+  }
+}
+```
+```json
+{
+  "type": "message",
+  "message": {
+    "role": "assistant",
+    "content": [{ "type": "text", "text": "It is 8:32 AM." }],
+    "api": "anthropic-messages",
+    "provider": "anthropic",
+    "model": "claude-opus-4-5",
+    "usage": {
+      "input": 1200,
+      "output": 45,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "totalTokens": 1245,
+      "cost": { "input": 0.018, "output": 0.00135, "cacheRead": 0, "cacheWrite": 0, "total": 0.01935 }
+    },
+    "stopReason": "stop",
+    "timestamp": 1708444802000
+  }
+}
+```
+
+**Tool call record** (when the LLM calls a tool):
+```json
+{
+  "type": "message",
+  "message": {
+    "role": "assistant",
+    "content": [
+      { "type": "text", "text": "Let me check the time." },
+      { "type": "tool_use", "id": "toolu_01abc", "name": "bash", "input": { "command": "date" } }
+    ],
+    "api": "anthropic-messages",
+    "provider": "anthropic",
+    "model": "claude-opus-4-5",
+    "stopReason": "tool_use",
+    "timestamp": 1708444801000
+  }
+}
+```
+
+**Tool result record**:
+```json
+{
+  "type": "message",
+  "message": {
+    "role": "user",
+    "content": [
+      { "type": "tool_result", "tool_use_id": "toolu_01abc", "content": "Fri Feb 20 08:32:35 UTC 2026\n" }
+    ]
+  }
+}
+```
+
+The `CURRENT_SESSION_VERSION` constant (from `@mariozechner/pi-coding-agent`) is `3` as of this
+writing. The memory indexer (`src/memory/session-files.ts`) reads these files and extracts only
+`type: "message"` records with `role: "user"` or `role: "assistant"`, ignoring tool calls.
+
+The `sessions.json` index maps session keys to `SessionEntry` objects:
+```json
+{
+  "telegram:default:direct:owner123": {
+    "sessionId": "boot-2026-02-20_08-32-35-000-a1b2c3d4",
+    "updatedAt": 1708444802000,
+    "sessionFile": "/home/node/.openclaw/state/agents/default/sessions/boot-2026-02-20_08-32-35-000-a1b2c3d4.jsonl",
+    "systemSent": true,
+    "chatType": "direct",
+    "model": "claude-opus-4-5",
+    "modelProvider": "anthropic",
+    "totalTokens": 1245,
+    "totalTokensFresh": true,
+    "channel": "telegram"
+  }
+}
+```
+
+---
+
+### Minimal Valid Config Schema
+
+`openclaw.json` is a JSON5 file validated by Zod. The absolute minimum to boot the Gateway
+with a single Anthropic provider and Telegram channel:
+
+```json
+{
+  "gateway": {
+    "bind": "loopback",
+    "port": 18789
+  },
+  "providers": {
+    "anthropic": {
+      "apiKey": "${ANTHROPIC_API_KEY}"
+    }
+  },
+  "agents": {
+    "defaults": {
+      "model": "claude-opus-4-5",
+      "provider": "anthropic"
+    }
+  },
+  "telegram": {
+    "bots": [
+      {
+        "token": "${TELEGRAM_BOT_TOKEN}"
+      }
+    ]
+  }
+}
+```
+
+For the simulator (no real channels, no real LLM), the minimal config is even simpler:
+
+```json
+{
+  "gateway": {
+    "bind": "loopback",
+    "port": 18789
+  },
+  "providers": {
+    "mock": {
+      "baseUrl": "http://localhost:9999",
+      "apiKey": "mock",
+      "api": "openai-completions",
+      "models": [{ "id": "mock-model", "name": "Mock Model" }]
+    }
+  },
+  "agents": {
+    "defaults": {
+      "model": "mock-model",
+      "provider": "mock"
+    }
+  }
+}
+```
+
+Key config sections relevant to the simulator:
+
+| Section | Purpose |
+|---|---|
+| `gateway.bind` | `"loopback"` (127.0.0.1 only) or `"any"` |
+| `gateway.port` | Default 18789 |
+| `gateway.auth` | Auth mode: `{ mode: "none" }` for simulator |
+| `providers.<name>` | LLM provider definitions (baseUrl, apiKey, models list) |
+| `agents.defaults.model` | Default model ID |
+| `agents.defaults.provider` | Default provider name |
+| `agents.defaults.sandbox` | Sandbox config: `{ mode: "off" }` to disable Docker |
+| `session.dmScope` | Session key scoping: `"main"` (default) |
+| `bindings` | Routing rules (array of `{ match: {...}, agentId: "..." }`) |
+| `<channel>` | Channel-specific config (e.g. `telegram`, `slack`, `discord`) |
+
+`${ENV_VAR}` substitution is supported in string values throughout the config.
+
+---
+
+### `getReplyFromConfig()` — Inbound Processing Pipeline
+
+The full pipeline from `MsgContext` to agent run (gap 5 from the review):
+
+```
+getReplyFromConfig(ctx, opts)
+        │
+        ▼
+1. Resolve agentId from sessionKey
+   resolveSessionAgentId({ sessionKey, config })
+
+2. Resolve model/provider defaults for this agent
+
+3. finalizeInboundContext(ctx)
+   - Normalize text fields (newlines, whitespace)
+   - Normalize ChatType to canonical value
+   - Set BodyForAgent, BodyForCommands fallback chain
+   - Resolve ConversationLabel
+   - Default CommandAuthorized = false
+   - Normalize MediaType/MediaTypes arrays
+
+4. applyMediaUnderstanding({ ctx, cfg, agentDir, activeModel })
+   - If ctx has MediaPath/MediaUrl: transcribe audio, describe images
+   - Populates ctx.MediaUnderstanding[]
+   - Skipped in OPENCLAW_TEST_FAST=1 mode
+
+5. applyLinkUnderstanding({ ctx, cfg })
+   - Fetches URLs found in ctx.Body
+   - Populates ctx.LinkUnderstanding[]
+   - Skipped in OPENCLAW_TEST_FAST=1 mode
+
+6. resolveCommandAuthorization({ ctx, cfg, commandAuthorized })
+   - Checks if sender is in allowlist
+   - Sets ctx.CommandAuthorized
+
+7. initSessionState({ ctx, cfg, commandAuthorized })
+   - Loads or creates SessionEntry from sessions.json
+   - Resolves sessionKey, sessionId, isNewSession
+   - Detects /new or /reset triggers
+   - Resolves group session key if group chat
+
+8. resolveReplyDirectives({ ... })
+   - Parses inline directives (/think, /verbose, /model, etc.)
+   - Resolves final provider/model
+   - Handles skill commands
+
+9. handleInlineActions({ ... })
+   - Handles /status, /help, /pairing, etc.
+   - Returns early with a reply if an inline action was triggered
+
+10. stageSandboxMedia({ ... })
+    - Copies media into sandbox workspace if sandboxed
+
+11. runPreparedReply({ ... })
+    - Assembles final prompt (see Prompt Assembly section)
+    - Enqueues onto Command Queue lane for this session
+    - Calls runEmbeddedPiAgent() → Pi Agent → LLM
+    - Returns ReplyPayload[]
+```
+
+Steps 4 and 5 (media/link understanding) are the main preprocessing steps that mutate `ctx`
+before the agent sees it. For the simulator, both can be no-ops.
+
+
 
 Based on this analysis, an "OpenClaw simulator" needs to mock the following major components:
 
