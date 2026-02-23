@@ -9,8 +9,8 @@
 
 | Phase | Description                                                                                          | Status   |
 |-------|------------------------------------------------------------------------------------------------------|----------|
-| 1     | Architecture analysis — understand the codebase and technical design                                 | Underway |
-| 2     | Simulation — build a local simulation to understand function and flows                               | Planned  |
+| 1     | Architecture analysis — understand the codebase and technical design                                 | Done     |
+| 2     | Simulation — build a local simulation to understand function and flows                               | Underway |
 | 3     | Vulnerability analysis — identify security issues and plan mitigations                               | Planned  |
 | 4     | Security deployment plan — design an isolated, monitored sandbox with structural data protections    | Planned  |
 | 5     | Sandbox build & test — deploy into the locked-down sandbox, run self-contained test tasks, observe   | Planned  |
@@ -22,9 +22,13 @@
 
 ## Phase 1: Architecture Analysis
 
-Underway, see ARCHITECTURE_ANALYSIS.md
+Done, see ARCHITECTURE_ANALYSIS.md
 
 ---
+
+## Phase 2: Simulation
+
+Underway, see simulation/
 
 ## Phase 4 (Preview): AWS Deployment Planning
 
