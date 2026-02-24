@@ -101,7 +101,7 @@ export class ScenarioRunner {
   /** Run the full pipeline for a single inbound message. */
   async processMessage(
     ctx: MsgContext,
-    agentSpec: Parameters<typeof runAgentStub>[1],
+    agentSpec?: Parameters<typeof runAgentStub>[1],
   ): Promise<{ blocked: boolean; reason?: string }> {
     this.recordHook("message_received", JSON.stringify({ body: ctx.Body, sender: ctx.SenderId }));
 
