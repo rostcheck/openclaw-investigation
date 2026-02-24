@@ -61,12 +61,16 @@ simulation/
 │   ├── 05-session-reset/      ← /new command → session reset
 │   ├── 06-cron-heartbeat/     ← scheduled heartbeat run
 │   ├── 07-command-queue-race/ ← two messages arrive simultaneously
-│   └── 08-outbound-retry/     ← delivery failure → retry backoff
+│   ├── 08-outbound-retry/     ← delivery failure → retry backoff
+│   ├── 09-weather-query/      ← owner asks for weather → tool call → forecast
+│   ├── 10-web-search/         ← owner asks to search → tool call → results
+│   └── 11-save-note/          ← owner asks to save a note → write_file → confirm
 └── harness/
     ├── types.ts               ← shared types for the simulator
     ├── msg-context.ts         ← MsgContext factory helpers
     ├── session-store.ts       ← in-memory session store stub
-    ├── agent-stub.ts          ← Pi Agent stub (no real LLM)
+    ├── tools.ts               ← tool registry (weather, web_search, write_file)
+    ├── agent-stub.ts          ← Pi Agent stub with scripted + rule-based modes
     ├── delivery-capture.ts    ← captures outbound payloads
     └── run-scenario.ts        ← scenario runner entry point
 ```
@@ -74,6 +78,8 @@ simulation/
 ---
 
 ## Scenarios
+
+### Structural (pipeline mechanics)
 
 | # | Scenario | Key Flow | What It Tests |
 |---|----------|----------|---------------|
@@ -85,6 +91,17 @@ simulation/
 | 06 | Cron heartbeat | Scheduled heartbeat fires | Cron lane, heartbeat model override |
 | 07 | Command queue race | Two messages arrive <100ms apart | Lane serialization, collect mode |
 | 08 | Outbound retry | Channel send fails transiently | Delivery queue, backoff schedule |
+
+### Functional (user-story / rule-based agent)
+
+Scenarios 09–11 pass no script — the agent stub decides what to do via a rule engine,
+mirroring LLM decision-making deterministically. Assertions are on user-visible outcomes.
+
+| # | Scenario | User message | Tool called | What It Tests |
+|---|----------|-------------|-------------|---------------|
+| 09 | Weather query | "What's the weather in Austin?" | `weather` | Tool selection, fixture data, reply formatting |
+| 10 | Web search | "Search for openclaw security" | `web_search` | Search tool, result surfacing |
+| 11 | Save note | "Note: buy groceries on Friday" | `write_file` | File write, workspace-relative path check |
 
 ---
 
